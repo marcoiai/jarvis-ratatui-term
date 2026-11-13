@@ -1265,10 +1265,12 @@ impl App {
                 let result = if is_direct {
                     let direct_start = Instant::now();
                     if solo_provider == "cellm" {
+                        let is_greeting = direct_is_greeting(&messages);
+                        let lean_messages = direct_chat_messages(messages);
                         let selected = roles.model_for(&roles.solo_role, "active");
                         let result = query_provider(
-                            &client, "cellm", messages, workspace, &url,
-                            selected, &groq_model, &gemini_model, true,
+                            &client, "cellm", lean_messages, workspace, &url,
+                            selected, &groq_model, &gemini_model, !is_greeting,
                             evidence, metrics.clone(), Some(tx.clone()), forced_source_review, None,
                         ).await;
                         metrics.stage("Direct", "cellm", direct_start, result.is_ok());
