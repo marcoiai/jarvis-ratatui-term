@@ -8,7 +8,7 @@ impl Route {
     pub fn needs_ollama(&self, roles:&Roles)->bool {
         match self {
             Self::Local(_)=>false,
-            Self::Direct=>true,
+            Self::Direct=>roles.selected_provider()=="ollama",
             Self::Solo=>roles.selected_provider()=="ollama",
             Self::Symphony=>[&roles.investigator,&roles.architect,&roles.reviewer].iter().any(|p|p.as_str()=="ollama"),
         }
