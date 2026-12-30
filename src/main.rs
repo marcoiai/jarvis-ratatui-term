@@ -970,7 +970,7 @@ impl App {
             return;
         }
         if input == "/providers" {
-            self.output.push_str("Providers: ollama (local), gemini (GEMINI_API_KEY/GOOGLE_API_KEY), groq (GROQ_API_KEY), openai (planned).\n");
+            self.output.push_str("Providers: ollama (local), cellm (local :8080), gemini (GEMINI_API_KEY/GOOGLE_API_KEY), groq (GROQ_API_KEY), openai (planned).\n");
             self.output.push_str(&self.roles.summary());
             return;
         }
@@ -1134,14 +1134,17 @@ impl App {
             let groq_model = self.groq_model.clone();
             let gemini_model = self.gemini_model.clone();
             let participants: Vec<&str> = if matches!(&route, router::Route::Direct) {
-                // Direct means local Ollama, regardless of configured cloud roles.
-                vec!["ollama"]
+                if roles.selected_provider() == "cellm" {
+                    vec!["cellm"]
+                } else {
+                    vec!["ollama"]
+                }
             } else if matches!(&route, router::Route::Symphony) {
                 vec![&roles.investigator, &roles.architect, &roles.reviewer]
             } else {
                 vec![roles.selected_provider()]
             };
-            if participants.iter().any(|p| *p != "ollama") && !self.cloud_allowed {
+            if participants.iter().any(|p| *p != "ollama" && *p != "cellm") && !self.cloud_allowed {
                 self.busy = false;
                 self.started_at = None;
                 self.history.pop();
@@ -1231,6 +1234,7 @@ impl App {
                 let can_use_symphony = [&roles.investigator, &roles.architect, &roles.reviewer]
                     .iter().all(|provider| match provider.as_str() {
                         "ollama" => local_ready,
+                        "cellm" => true,
                         "groq" => cloud_permission && credentials::get("groq").is_some(),
                         "gemini" => cloud_permission && credentials::get("gemini").is_some(),
                         _ => false,
@@ -1260,16 +1264,26 @@ impl App {
                 let solo_provider=roles.selected_provider().to_owned();
                 let result = if is_direct {
                     let direct_start = Instant::now();
-                    // Direct mode remains local: no cloud auditor or knowledge
-                    // extraction. Code reviews still require observable evidence.
-                    // Broad reviews use a bounded source baseline before synthesis.
-                    let result = query_direct_ollama(
-                        &client, &url, &ollama_model, messages, workspace,
-                        evidence, metrics.clone(), tx.clone(),
-                        forced_source_review, broad_source_review, advisory.as_deref()
-                    ).await;
-                    metrics.stage("Direct", "ollama", direct_start, result.is_ok());
-                    result
+                    if solo_provider == "cellm" {
+                        let is_greeting = direct_is_greeting(&messages);
+                        let lean_messages = direct_chat_messages(messages);
+                        let selected = roles.model_for(&roles.solo_role, "active");
+                        let result = query_provider(
+                            &client, "cellm", lean_messages, workspace, &url,
+                            selected, &groq_model, &gemini_model, !is_greeting,
+                            evidence, metrics.clone(), Some(tx.clone()), forced_source_review, None,
+                        ).await;
+                        metrics.stage("Direct", "cellm", direct_start, result.is_ok());
+                        result
+                    } else {
+                        let result = query_direct_ollama(
+                            &client, &url, &ollama_model, messages, workspace,
+                            evidence, metrics.clone(), tx.clone(),
+                            forced_source_review, broad_source_review, advisory.as_deref()
+                        ).await;
+                        metrics.stage("Direct", "ollama", direct_start, result.is_ok());
+                        result
+                    }
                 } else if is_symphony {
                     run_symphony(&client, &roles, messages, workspace, &url,
                         &ollama_model, &groq_model, &gemini_model, evidence, metrics.clone(),
@@ -1280,10 +1294,10 @@ impl App {
                         .map(|m| m.content.clone()).unwrap_or_default();
                     let primary_start = Instant::now();
                     let selected=roles.model_for(&roles.solo_role,
-                        match solo_provider.as_str(){"ollama"=>&ollama_model,"groq"=>&groq_model,"gemini"=>&gemini_model,_=>&ollama_model});
+                        match solo_provider.as_str(){"ollama"=>&ollama_model,"cellm"=>"active","groq"=>&groq_model,"gemini"=>&gemini_model,_=>&ollama_model});
                     let result=query_provider(&client, &solo_provider, messages, workspace.clone(),
                         &url,
-                        if solo_provider=="ollama"{selected}else{&ollama_model},
+                        if solo_provider=="ollama" || solo_provider=="cellm"{selected}else{&ollama_model},
                         if solo_provider=="groq"{selected}else{&groq_model},
                         if solo_provider=="gemini"{selected}else{&gemini_model}, true,
                         evidence.clone(), metrics.clone(), Some(tx.clone()), forced_source_review, None).await;
@@ -1297,7 +1311,7 @@ impl App {
                             let extraction_provider = solo_provider.clone();
                             let extraction_workspace = workspace.clone();
                             let extraction_host = url.clone();
-                            let extraction_ollama_model = if solo_provider=="ollama" { selected.to_owned() } else { ollama_model.clone() };
+                            let extraction_ollama_model = if solo_provider=="ollama" || solo_provider=="cellm" { selected.to_owned() } else { ollama_model.clone() };
                             let extraction_groq_model = if solo_provider=="groq" { selected.to_owned() } else { groq_model.clone() };
                             let extraction_gemini_model = if solo_provider=="gemini" { selected.to_owned() } else { gemini_model.clone() };
                             let extraction_evidence = evidence.clone();
@@ -2327,9 +2341,11 @@ async fn query_provider(client: &reqwest::Client, provider: &str, messages: Vec<
     // auditor's streamed JSON into a non-streaming cloud answer.
     let audit_updates = if provider == "ollama" { updates.clone() } else { None };
 
+    let cellm_host = env::var("CELLM_HOST").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
     let answer = match provider {
         "ollama" => ask_ollama(client, host, local_model, messages, workspace, allow_tools,
             false, false, minimum_new_reads, baseline_event_count, evidence, metrics.clone(), updates).await,
+        "cellm" => cloud::cellm(client, &cellm_host, local_model, messages, workspace, allow_tools, evidence, metrics.clone()).await,
         "groq" => cloud::groq(client, groq_model, messages, workspace, allow_tools, evidence, metrics.clone()).await,
         "gemini" => cloud::gemini(client, gemini_model, messages, workspace, allow_tools, evidence, metrics.clone()).await,
         other => Err(format!("Unsupported provider: {other}")),
@@ -2499,9 +2515,9 @@ async fn run_symphony(client: &reqwest::Client, roles: &roles::Roles,
         )});
         let stage_start=Instant::now();
         let selected_model=roles.model_for(&name.to_ascii_lowercase(),
-            match *provider {"ollama"=>local_model,"groq"=>groq_model,"gemini"=>gemini_model,_=>local_model});
+            match *provider {"ollama"=>local_model,"cellm"=>"active","groq"=>groq_model,"gemini"=>gemini_model,_=>local_model});
         let result=query_provider(client,provider,stage,workspace.clone(),host,
-            if *provider=="ollama"{selected_model}else{local_model},
+            if *provider=="ollama" || *provider=="cellm"{selected_model}else{local_model},
             if *provider=="groq"{selected_model}else{groq_model},
             if *provider=="gemini"{selected_model}else{gemini_model},
             index == 0,evidence.clone(),metrics.clone(),

@@ -65,8 +65,18 @@ fn groq_compact_messages(messages: &[Value]) -> Vec<Value> {
     }).collect()
 }
 
-pub async fn groq(client: &reqwest::Client, model: &str, messages: Vec<Message>, workspace: PathBuf, allow_tools: bool, evidence: EvidenceCache, metrics: Metrics) -> Result<String, String> {
-    let key = credentials::get("groq").ok_or("Missing Groq API key. Use /apikey groq")?;
+async fn openai_compatible_chat(
+    client: &reqwest::Client,
+    provider_label: &str,
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    messages: Vec<Message>,
+    workspace: PathBuf,
+    allow_tools: bool,
+    evidence: EvidenceCache,
+    metrics: Metrics,
+) -> Result<String, String> {
     let mut convo: Vec<Value> = messages.into_iter().map(|m| json!({"role":m.role,"content":m.content})).collect();
     let rounds = if allow_tools { crate::investigation::tool_rounds() } else { 0 };
     for round in 0..=rounds {
@@ -74,15 +84,16 @@ pub async fn groq(client: &reqwest::Client, model: &str, messages: Vec<Message>,
         if allow_tools && !tools_enabled {
             convo.push(json!({"role":"user","content":crate::investigation::FINALIZE}));
         }
-        // Rate limits are shared across all Groq calls, including other Symphony roles.
-        // Retry the exact same turn; never re-execute completed file tools.
         let mut retries = 0;
-        let outgoing = groq_compact_messages(&convo);
+        let outgoing = if provider_label.eq_ignore_ascii_case("groq") { groq_compact_messages(&convo) } else { convo.clone() };
         let response = loop {
-            let response = client.post("https://api.groq.com/openai/v1/chat/completions")
-                .bearer_auth(&key)
+            let mut req = client.post(endpoint);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let response = req
                 .json(&if tools_enabled { json!({"model":model,"messages":outgoing,"stream":false,"tools":file_tools::definitions(),"tool_choice":"auto"}) } else { json!({"model":model,"messages":outgoing,"stream":false}) })
-                .send().await.map_err(|e|format!("Groq connection: {e}"))?;
+                .send().await.map_err(|e|format!("{provider_label} connection: {e}"))?;
             if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {break response;}
             if retries >= 3 {break response;}
             let retry_header = response.headers().get("retry-after")
@@ -95,23 +106,55 @@ pub async fn groq(client: &reqwest::Client, model: &str, messages: Vec<Message>,
             tokio::time::sleep(Duration::from_secs(wait)).await;
         };
         let status = response.status();
-        if !status.is_success() {return Err(format!("Groq HTTP {status}: {}", response.text().await.unwrap_or_default().chars().take(600).collect::<String>()));}
+        if !status.is_success() {return Err(format!("{provider_label} HTTP {status}: {}", response.text().await.unwrap_or_default().chars().take(600).collect::<String>()));}
         let value: Value = response.json().await.map_err(|e|e.to_string())?;
-        if let (Some(i),Some(o))=(value["usage"]["prompt_tokens"].as_u64(),value["usage"]["completion_tokens"].as_u64()){ metrics.tokens("groq",model,i,o); }
+        if let (Some(i),Some(o))=(value["usage"]["prompt_tokens"].as_u64(),value["usage"]["completion_tokens"].as_u64()){ metrics.tokens(&provider_label.to_ascii_lowercase(),model,i,o); }
         let msg = &value["choices"][0]["message"];
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-        if calls.is_empty() {return msg["content"].as_str().map(str::to_owned).ok_or_else(||"Groq returned no message".into());}
-        if !tools_enabled { return Err("Unexpected Groq tool call during final synthesis".into()); }
+        if calls.is_empty() {return msg["content"].as_str().map(str::to_owned).ok_or_else(||format!("{provider_label} returned no message"));}
+        if !tools_enabled { return Err(format!("Unexpected {provider_label} tool call during final synthesis")); }
         convo.push(msg.clone());
         for call in calls {
-            let name = call["function"]["name"].as_str().ok_or("Groq tool missing name")?.to_owned();
+            let name = call["function"]["name"].as_str().ok_or_else(|| format!("{provider_label} tool missing name"))?.to_owned();
             let args_str = call["function"]["arguments"].as_str().unwrap_or("{}");
-            let args: Value = serde_json::from_str(args_str).map_err(|e|format!("Groq tool arguments: {e}"))?;
+            let args: Value = serde_json::from_str(args_str).map_err(|e|format!("{provider_label} tool arguments: {e}"))?;
             let output = tool(workspace.clone(), name, args, evidence.clone()).await?;
             convo.push(json!({"role":"tool","tool_call_id":call["id"],"content":output}));
         }
     }
-    Err("Groq ended without a final response".into())
+    Err(format!("{provider_label} ended without a final response"))
+}
+
+pub async fn groq(client: &reqwest::Client, model: &str, messages: Vec<Message>, workspace: PathBuf, allow_tools: bool, evidence: EvidenceCache, metrics: Metrics) -> Result<String, String> {
+    let key = credentials::get("groq").ok_or("Missing Groq API key. Use /apikey groq")?;
+    openai_compatible_chat(
+        client,
+        "Groq",
+        "https://api.groq.com/openai/v1/chat/completions",
+        Some(&key),
+        model,
+        messages,
+        workspace,
+        allow_tools,
+        evidence,
+        metrics,
+    ).await
+}
+
+pub async fn cellm(client: &reqwest::Client, host: &str, model: &str, messages: Vec<Message>, workspace: PathBuf, allow_tools: bool, evidence: EvidenceCache, metrics: Metrics) -> Result<String, String> {
+    let endpoint = format!("{}/v1/chat/completions", host.trim_end_matches('/'));
+    openai_compatible_chat(
+        client,
+        "CellM",
+        &endpoint,
+        None,
+        model,
+        messages,
+        workspace,
+        allow_tools,
+        evidence,
+        metrics,
+    ).await
 }
 
 pub async fn gemini(client: &reqwest::Client, model: &str, messages: Vec<Message>, workspace: PathBuf, allow_tools: bool, evidence: EvidenceCache, metrics: Metrics) -> Result<String, String> {

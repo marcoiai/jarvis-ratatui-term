@@ -53,7 +53,7 @@ impl Roles {
     }
 
     pub fn valid(provider: &str) -> bool {
-        matches!(provider, "ollama" | "groq" | "gemini" | "openai")
+        matches!(provider, "ollama" | "cellm" | "groq" | "gemini" | "openai")
     }
 
     pub fn set(&mut self, role: &str, provider: &str) -> Result<(), String> {
